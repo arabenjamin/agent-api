@@ -71,6 +71,9 @@ rand = "0.8"
 aws-config = { version = "1.5", features = ["behavior-version-latest"] }
 aws-sdk-secretsmanager = "1.54"
 
+# DuckDB for vector search
+duckdb = { version = "1.0", features = ["bundled"] }
+
 # Base64 encoding for Basic auth
 base64 = "0.22"
 

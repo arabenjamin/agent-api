@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
+use uuid::Uuid;
+
 use crate::models::{HttpMethod, ParameterLocation};
 use crate::repository::Neo4jClient;
 
@@ -325,15 +327,57 @@ impl ContextStore {
         contexts.is_empty()
     }
 
-    /// Load context from Neo4j by querying endpoints and building a summary.
+    /// Load all API contexts from Neo4j into memory. Call this at server startup.
+    pub async fn load_all(&self) {
+        let Some(neo4j) = &self.neo4j else { return };
+
+        let resources = match neo4j.list_resources().await {
+            Ok(r) => r,
+            Err(e) => {
+                warn!(error = %e, "Failed to list resources for context preload");
+                return;
+            }
+        };
+
+        info!(count = resources.len(), "Preloading API contexts from Neo4j");
+
+        for resource in resources {
+            if let Ok(ctx) = self.load_resource_context(neo4j, &resource.name, resource.id).await {
+                let key = Self::normalize_name(&resource.name);
+                let mut contexts = self.contexts.write().await;
+                contexts.insert(key, ctx);
+            }
+        }
+
+        let loaded = self.contexts.read().await.len();
+        info!(loaded, "API context preload complete");
+    }
+
+    /// Load context for a single resource by name, using the resource→endpoint graph.
     async fn load_from_neo4j(
         &self,
         neo4j: &Neo4jClient,
         api_name: &str,
     ) -> Result<ApiContext, ContextError> {
-        // Find endpoints matching this API name (by resource name)
+        // Look up the resource by name first
+        let resource = neo4j
+            .get_resource_by_name(api_name)
+            .await
+            .map_err(|e| ContextError::DatabaseError(e.to_string()))?
+            .ok_or_else(|| ContextError::NotFound(api_name.to_string()))?;
+
+        self.load_resource_context(neo4j, api_name, resource.id).await
+    }
+
+    /// Build an ApiContext from a Resource id by walking the graph.
+    async fn load_resource_context(
+        &self,
+        neo4j: &Neo4jClient,
+        api_name: &str,
+        resource_id: Uuid,
+    ) -> Result<ApiContext, ContextError> {
         let endpoints = neo4j
-            .find_endpoints_by_path(api_name)
+            .get_endpoints_for_resource(resource_id)
             .await
             .map_err(|e| ContextError::DatabaseError(e.to_string()))?;
 

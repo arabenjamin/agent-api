@@ -134,8 +134,11 @@ async fn run_serve(
 ) -> Result<()> {
     let client = connect_neo4j(config).await?;
 
-    // Configure LLM for healing
-    let llm_config = LlmConfig::new(&config.ollama_url, &config.ollama_model);
+    // Configure LLM for healing and semantic search
+    let mut llm_config = LlmConfig::new(&config.ollama_url, &config.ollama_model);
+    if let Ok(embed_model) = std::env::var("OLLAMA_EMBED_MODEL") {
+        llm_config = llm_config.with_embed_model(embed_model);
+    }
 
     // Create credential manager with appropriate secret provider
     let credential_manager = create_credential_manager(config, client.clone()).await;

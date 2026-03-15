@@ -10,8 +10,8 @@ use crate::models::{ApiCredential, CredentialType, InjectLocation, ParameterLoca
 use crate::repository::Neo4jClient;
 use crate::services::{
     ApiContext, ContextStore, CredentialManager, DiscoveryConfig, DiscoveryService, DocGenService,
-    EndpointSummary, EndpointWithParams, ExportFormat, ExportOptions, HttpExecutor, LlmClient,
-    LlmConfig, MarkdownReportGenerator, MergeStrategy, OpenApiExporter, OpenApiParser,
+    EndpointSummary, EndpointWithParams, ExportFormat, ExportOptions, HttpExecutor,
+    LlmClient, LlmConfig, MarkdownReportGenerator, MergeStrategy, OpenApiExporter, OpenApiParser,
     ParameterSummary, RepoAnalyzerService, RequestBuilder, SpecDiffer,
 };
 
@@ -649,6 +649,11 @@ impl ToolHandler {
         &self.context_store
     }
 
+    /// Preload all API contexts from Neo4j. Call once at server startup.
+    pub async fn load_context_store(&self) {
+        self.context_store.load_all().await;
+    }
+
     /// Execute a tool by name with the given arguments.
     pub async fn execute(&self, name: &str, arguments: Option<Value>) -> ToolCallResult {
         debug!(tool = %name, "Executing tool");
@@ -709,6 +714,43 @@ impl ToolHandler {
 
                 self.context_store.set(context).await;
 
+                // Generate and store embeddings in the background (non-blocking).
+                if let Some(llm_cfg) = &self.llm_config {
+                    if let Ok(llm) = LlmClient::with_config(llm_cfg.clone()) {
+                        let neo4j_clone = neo4j.clone();
+                        let endpoints_clone = result.endpoints.clone();
+                        tokio::spawn(async move {
+                            for ep in &endpoints_clone {
+                                let text = format!(
+                                    "{} {} {}",
+                                    ep.endpoint.method, ep.endpoint.path, ep.endpoint.summary
+                                );
+                                match llm.get_embedding(&text).await {
+                                    Ok(emb) => {
+                                        if let Err(e) = neo4j_clone
+                                            .store_endpoint_embedding(ep.endpoint.id, emb)
+                                            .await
+                                        {
+                                            tracing::warn!(
+                                                endpoint = %ep.endpoint.path,
+                                                error = %e,
+                                                "Failed to store embedding"
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::debug!(
+                                            error = %e,
+                                            "Embedding generation skipped"
+                                        );
+                                        break; // Don't retry remaining endpoints if model unavailable
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+
                 let response = json!({
                     "success": true,
                     "api_title": result.api_title,
@@ -737,55 +779,81 @@ impl ToolHandler {
 
         info!(query = %input.query, "Querying endpoints");
 
-        match neo4j.find_endpoints_by_path(&input.query).await {
-            Ok(endpoints) => {
-                if endpoints.is_empty() {
-                    return ToolCallResult::success_text(format!(
-                        "No endpoints found matching: {}",
-                        input.query
-                    ));
-                }
-
-                let mut results = Vec::new();
-                for endpoint in endpoints {
-                    // Get parameters for this endpoint
-                    let params = neo4j
-                        .get_parameters_for_endpoint(endpoint.id)
-                        .await
-                        .unwrap_or_default();
-
-                    let param_list: Vec<_> = params
-                        .iter()
-                        .map(|p| {
-                            json!({
-                                "name": p.name,
-                                "location": p.location.to_string(),
-                                "required": p.required,
-                                "type": p.param_type
-                            })
-                        })
-                        .collect();
-
-                    results.push(json!({
-                        "id": endpoint.id.to_string(),
-                        "path": endpoint.path,
-                        "method": endpoint.method.to_string(),
-                        "summary": endpoint.summary,
-                        "operation_id": endpoint.operation_id,
-                        "status": format!("{:?}", endpoint.status),
-                        "parameters": param_list
-                    }));
-                }
-
-                let response = json!({
-                    "count": results.len(),
-                    "endpoints": results
-                });
-
-                ToolCallResult::success_text(serde_json::to_string_pretty(&response).unwrap())
+        // Try semantic (vector) search first if LLM is configured; fall back to CONTAINS.
+        let endpoints = if let Some(llm_cfg) = &self.llm_config {
+            match LlmClient::with_config(llm_cfg.clone())
+                .and_then(|llm| Ok(llm))
+            {
+                Ok(llm) => match llm.get_embedding(&input.query).await {
+                    Ok(embedding) => {
+                        match neo4j.find_endpoints_by_embedding(embedding, 20).await {
+                            Ok(results) if !results.is_empty() => {
+                                debug!(count = results.len(), "Semantic search returned results");
+                                results
+                            }
+                            _ => {
+                                debug!("Semantic search empty/failed, falling back to CONTAINS");
+                                neo4j.find_endpoints_by_path(&input.query).await.unwrap_or_default()
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        debug!("Embedding unavailable, using CONTAINS search");
+                        neo4j.find_endpoints_by_path(&input.query).await.unwrap_or_default()
+                    }
+                },
+                Err(_) => neo4j.find_endpoints_by_path(&input.query).await.unwrap_or_default(),
             }
-            Err(e) => ToolCallResult::error(format!("Query failed: {}", e)),
+        } else {
+            match neo4j.find_endpoints_by_path(&input.query).await {
+                Ok(r) => r,
+                Err(e) => return ToolCallResult::error(format!("Query failed: {}", e)),
+            }
+        };
+
+        if endpoints.is_empty() {
+            return ToolCallResult::success_text(format!(
+                "No endpoints found matching: {}",
+                input.query
+            ));
         }
+
+        let mut results = Vec::new();
+        for endpoint in endpoints {
+            let params = neo4j
+                .get_parameters_for_endpoint(endpoint.id)
+                .await
+                .unwrap_or_default();
+
+            let param_list: Vec<_> = params
+                .iter()
+                .map(|p| {
+                    json!({
+                        "name": p.name,
+                        "location": p.location.to_string(),
+                        "required": p.required,
+                        "type": p.param_type
+                    })
+                })
+                .collect();
+
+            results.push(json!({
+                "id": endpoint.id.to_string(),
+                "path": endpoint.path,
+                "method": endpoint.method.to_string(),
+                "summary": endpoint.summary,
+                "operation_id": endpoint.operation_id,
+                "status": format!("{:?}", endpoint.status),
+                "parameters": param_list
+            }));
+        }
+
+        let response = json!({
+            "count": results.len(),
+            "endpoints": results
+        });
+
+        ToolCallResult::success_text(serde_json::to_string_pretty(&response).unwrap())
     }
 
     async fn handle_execute_request(&self, arguments: Option<Value>) -> ToolCallResult {

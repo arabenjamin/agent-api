@@ -156,6 +156,9 @@ impl McpServerCore {
             .await
             .map_err(|e| McpServerError::Transport(e.to_string()))?;
 
+        // Preload context store from Neo4j
+        self.tool_handler.load_context_store().await;
+
         // Main message loop
         while let Some(msg) = rx.recv().await {
             match msg {
@@ -475,6 +478,9 @@ impl McpServer {
         );
 
         let (transport, mut rx) = StdioTransport::new();
+
+        // Preload context store from Neo4j
+        self.tool_handler.load_context_store().await;
 
         // Main message loop
         while let Some(result) = rx.recv().await {

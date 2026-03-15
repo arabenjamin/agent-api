@@ -156,6 +156,48 @@ impl Neo4jClient {
         Ok(())
     }
 
+    /// Store an embedding vector on an Endpoint node.
+    pub async fn store_endpoint_embedding(&self, id: Uuid, embedding: Vec<f32>) -> Result<()> {
+        // Convert to f64 list for Neo4j
+        let embedding_f64: Vec<f64> = embedding.iter().map(|&v| v as f64).collect();
+        let q = query(
+            "MATCH (e:Endpoint {id: $id}) SET e.embedding = $embedding",
+        )
+        .param("id", id.to_string())
+        .param("embedding", embedding_f64);
+
+        self.graph().run(q).await?;
+        Ok(())
+    }
+
+    /// Find endpoints by semantic similarity to a query embedding.
+    ///
+    /// Requires the `endpoint_embedding` vector index (created by `init_schema`).
+    pub async fn find_endpoints_by_embedding(
+        &self,
+        embedding: Vec<f32>,
+        limit: usize,
+    ) -> Result<Vec<Endpoint>> {
+        let embedding_f64: Vec<f64> = embedding.iter().map(|&v| v as f64).collect();
+        let q = query(
+            "CALL db.index.vector.queryNodes('endpoint_embedding', $limit, $embedding)
+             YIELD node AS e, score
+             RETURN e
+             ORDER BY score DESC",
+        )
+        .param("limit", limit as i64)
+        .param("embedding", embedding_f64);
+
+        let mut result = self.graph().execute(q).await?;
+        let mut endpoints = Vec::new();
+
+        while let Some(row) = result.next().await? {
+            endpoints.push(row_to_endpoint(row)?);
+        }
+
+        Ok(endpoints)
+    }
+
     /// Delete an Endpoint and all its relationships.
     pub async fn delete_endpoint(&self, id: Uuid) -> Result<()> {
         let q = query("MATCH (e:Endpoint {id: $id}) DETACH DELETE e").param("id", id.to_string());

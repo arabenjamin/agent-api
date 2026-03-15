@@ -56,6 +56,27 @@ impl Neo4jClient {
             self.graph.run(neo4rs::query(index)).await?;
         }
 
+        // Vector index for semantic endpoint search.
+        // Dimension matches the embedding model; defaults to 1024 (bge-m3 / nomic-embed).
+        // Override via EMBED_DIMENSIONS env var.
+        let dims: usize = std::env::var("EMBED_DIMENSIONS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1024);
+
+        let vector_index = format!(
+            "CREATE VECTOR INDEX endpoint_embedding IF NOT EXISTS \
+             FOR (e:Endpoint) ON (e.embedding) \
+             OPTIONS {{indexConfig: {{\
+               `vector.dimensions`: {dims}, \
+               `vector.similarity_function`: 'cosine'\
+             }}}}"
+        );
+        // Non-fatal: older Neo4j versions may not support vector indexes.
+        if let Err(e) = self.graph.run(neo4rs::query(&vector_index)).await {
+            tracing::warn!(error = %e, "Could not create endpoint vector index (requires Neo4j 5+)");
+        }
+
         Ok(())
     }
 }

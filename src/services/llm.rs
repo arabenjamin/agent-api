@@ -47,6 +47,9 @@ pub struct LlmConfig {
     /// Model name to use.
     pub model: String,
 
+    /// Separate model for embeddings (defaults to `model` if not set).
+    pub embed_model: Option<String>,
+
     /// Request timeout.
     pub timeout: Duration,
 
@@ -62,6 +65,7 @@ impl Default for LlmConfig {
         Self {
             base_url: DEFAULT_OLLAMA_URL.to_string(),
             model: DEFAULT_MODEL.to_string(),
+            embed_model: None,
             timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
             temperature: 0.7,
             max_tokens: None,
@@ -77,6 +81,17 @@ impl LlmConfig {
             model: model.into(),
             ..Default::default()
         }
+    }
+
+    /// Set a dedicated embedding model (different from the inference model).
+    pub fn with_embed_model(mut self, model: impl Into<String>) -> Self {
+        self.embed_model = Some(model.into());
+        self
+    }
+
+    /// Return the model name to use for embeddings.
+    pub fn effective_embed_model(&self) -> &str {
+        self.embed_model.as_deref().unwrap_or(&self.model)
     }
 
     /// Set temperature.
@@ -343,6 +358,50 @@ impl LlmClient {
             duration_ns: gen_response.total_duration,
             tokens_evaluated: gen_response.eval_count,
         })
+    }
+
+    /// Generate embeddings for a text.
+    pub async fn get_embedding(&self, prompt: &str) -> Result<Vec<f32>, LlmError> {
+        let url = format!("{}/api/embeddings", self.config.base_url);
+
+        // Ollama embeddings request
+        #[derive(Serialize)]
+        struct EmbeddingRequest<'a> {
+            model: &'a str,
+            prompt: &'a str,
+        }
+
+        // Ollama embeddings response
+        #[derive(Deserialize)]
+        struct EmbeddingResponse {
+            embedding: Vec<f32>,
+        }
+
+        let embed_model = self.config.effective_embed_model().to_string();
+        let request = EmbeddingRequest {
+            model: &embed_model,
+            prompt,
+        };
+
+        debug!(
+            model = %self.config.model,
+            prompt_len = prompt.len(),
+            "Sending embedding request to Ollama"
+        );
+
+        let response = self.client.post(&url).json(&request).send().await?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(LlmError::GenerationFailed(format!(
+                "Status {}: {}",
+                status, body
+            )));
+        }
+
+        let emb_response: EmbeddingResponse = response.json().await?;
+        Ok(emb_response.embedding)
     }
 
     /// Chat with the model using message history.
